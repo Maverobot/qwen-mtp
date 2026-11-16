@@ -16,8 +16,6 @@ Before starting NInfer:
 - Stop any other large model server on the GPU. The `qwen36`, `qwen36-multi`, and
   `qwen38` systemd units only coordinate with each other; they do not stop this
   Docker container. Likewise, stop NInfer before starting a llama.cpp profile.
-- Ensure the saved Tailscale and LAN bind addresses are available on the host.
-  A changed LAN address requires updating the container's published bindings.
 
 ### Start
 
@@ -29,11 +27,9 @@ docker start ninfer
 
 ### Start automatically
 
-Keep the container's restart policy at `no`. With a Docker restart policy, the
-container can start before Tailscale assigns its address, and the port binding
-fails. Instead, use a user systemd service that waits until both bind addresses
-exist and Docker responds, then runs `docker start ninfer`. Give the service no
-stop command, so logging out does not stop the model.
+Keep the container's restart policy at `no`. Instead, use a user systemd service
+that waits until Docker responds, then runs `docker start ninfer`. Give the
+service no stop command, so logging out does not stop the model.
 
 A user service starts when you log in. To start it at boot without logging in,
 enable lingering once:
@@ -42,8 +38,9 @@ enable lingering once:
 sudo loginctl enable-linger "$USER"
 ```
 
-If the LAN address changes, for example after a new DHCP lease, the start fails
-until the container's bindings are updated. Reserve the address on the router.
+The container publishes port 13838 on every host IPv4 address, so a changed LAN
+or Tailscale address doesn't stop it from starting. LAN clients still connect to
+the current LAN address; reserve it on the router to keep their base URL stable.
 
 ### Monitor
 
@@ -72,9 +69,9 @@ docker stop ninfer
    docker port ninfer 8080/tcp
    ```
 
-2. Use a published host address, or its Tailscale DNS name, as `SERVER_HOST` in
-   the following commands. Don't assume `127.0.0.1` is published. After startup,
-   check the service and model metadata:
+2. On the host, use `127.0.0.1` as `SERVER_HOST` in the following commands.
+   From another device, use the host's LAN address or its Tailscale DNS name.
+   After startup, check the service and model metadata:
 
    ```sh
    curl -fsS "http://SERVER_HOST:13838/health"
@@ -84,11 +81,17 @@ docker stop ninfer
 3. Configure your OpenAI Chat Completions client with base URL
    `http://SERVER_HOST:13838/v1` and the model ID in the profile below.
 
-The deployment publishes only its selected Tailscale and LAN addresses, not all
-host interfaces. It does not validate API keys; a client that requires a value
-can use the nonsecret placeholder `local`. Any device that can reach either
-published endpoint can invoke the model. Tailscale encrypts traffic on its route;
-ordinary LAN HTTP does not. Do not expose this unauthenticated service publicly.
+The deployment publishes port 13838 on all host IPv4 addresses (`0.0.0.0`), but
+not on IPv6. Besides LAN and Tailscale clients, local virtual machines, other
+containers, and any network the host joins later can reach it. Docker-published
+ports bypass host firewall rules such as ufw. When you recreate the container,
+keep the explicit `0.0.0.0` host IP in `-p 0.0.0.0:13838:8080`: without it,
+Docker also publishes the port on IPv6, and the host has global IPv6 addresses.
+
+The service does not validate API keys; a client that requires a value can use
+the nonsecret placeholder `local`. Any device that can reach the port can invoke
+the model. Tailscale encrypts traffic on its route; ordinary LAN HTTP does not.
+Do not expose this unauthenticated service publicly.
 
 ### Ready state
 
