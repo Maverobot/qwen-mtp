@@ -1,6 +1,6 @@
 # Run NInfer
 
-Use the existing Docker container named `ninfer` to serve Qwen3.8-27B with
+Use the existing Docker container named `ninfer` to serve Qwen4-35B-A3B with
 text/image input and tool support. The container name is independent of the
 client: Pi, RikkaHub, and other OpenAI-compatible clients use the same service.
 
@@ -106,24 +106,29 @@ The validated profile uses these settings:
 
 | Setting | Value |
 | --- | --- |
-| Model | Standard Qwen3.8-27B GSQ-RCO IQ3_S, not the heretic variant |
-| Model ID | `qwen3.8-27b` |
+| Model | Qwen4-35B-A3B GSQ-RCO IQ3_S, NInfer v3 artifact (`WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-NInfer-v3`) |
+| n-gram table | BF16 table (`WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3`), read from its file |
+| Image | `ghcr.io/iamwavecut/ninfer-all:cuda13.4-b6d5ef5d8b90` |
+| Model ID | `qwen4-35b-a3b` |
 | Per-request context | `229376` tokens (224K) |
-| Shared KV pool | `474560` tokens, fixed with `--kv-capacity` |
+| KV capacity | `458752` tokens: two full 224K windows, allocated at startup |
 | Active generation requests | `2`; further requests wait |
 | Vision | `--vision --vision-residency overlay` |
-| Default reasoning effort | `medium`; overridable per request |
-| Speculative decoding | MTP, draft tokens `3` |
+| Default reasoning effort | `medium`, which the Qwen4 template renders as `high`; overridable per request |
+| Speculative decoding | DFlash2, `--draft-tokens 6 --draft-min-p 0.6` |
 | KV format / Gated DeltaNet state | `rk4v4` / FP16 |
 | Prefill | Concurrent prefill, 512-token chunks |
 | Host cache | `2048` MiB |
 
-The pool size is fixed rather than `--kv-capacity auto`. Automatic sizing measures
-free GPU memory at startup, so a container started at boot, before desktop
-programs allocate GPU memory, reserves a larger pool and later leaves less memory
-for the desktop. The fixed value leaves about 1.6 GiB free with a typical desktop
-running and still holds two Pi requests, which together reserve about 451,600
-tokens.
+The Qwen4 template accepts the reasoning efforts `xhigh`, `high`, `low`, and `off`.
+The server maps `minimal` to `low`, `medium` to `high`, `max` to `xhigh`, and
+`none` to `off`.
+
+Qwen4 uses NInfer's checkpoint catalog, not the hybrid prefix cache, so
+`--use-alt-prefix-caching` and `--kv-capacity auto` don't apply. The engine
+allocates the KV for both 224K windows when it starts, and GPU memory stays flat
+under load. About 1.4 GiB remains free with a light desktop, compared with about
+2.0 GiB in the previous Qwen3.8 profile.
 
 Input, image tokens, reasoning, and generated text share the context window.
 224K is not an additional output allowance. The server has no fixed 16K output
@@ -132,15 +137,10 @@ cap; clients can impose their own limits. The configured Pi client reserves
 
 ### Concurrent requests
 
-When a request starts, the server reserves KV space for its prompt plus its full
-output allowance until the request finishes. Two requests run together only when
-both reservations fit in the shared pool.
-
-Pi sets its output allowance to the remaining window, so each Pi request reserves
-about 225K tokens regardless of prompt length. Two Pi requests fit in the pool
-and generate concurrently. A third request waits for a free slot, and a request
-that waits longer than 10 minutes fails with HTTP 503 `request_queue_timeout`.
-A client that omits its output limit receives about half the pool per request.
+Pi sets its output allowance to the remaining window, so each Pi request needs a
+full 224K window regardless of prompt length. The server holds a full window for
+each of its two generation slots, so two Pi requests generate concurrently. A
+third request waits for a free slot.
 
 The retained container is the source of truth for its image and launch arguments:
 
@@ -151,39 +151,51 @@ docker inspect ninfer --format '{{json .Config.Cmd}}'
 
 ## Validation scope
 
-On 2026-10-24, two independent requests using Pi's output allowance generated
-concurrently with these inputs per request: 8K, 128K, 192K, and about 212K tokens
-(near the full 224K window, twice), plus one long and one short request together.
-The answers passed their coding and retrieval checks, except for one of four cold
-requests near 210K tokens, which retrieved a wrong value. Small-image,
-default-reasoning, and reasoning-override checks passed on this profile. The
-minimum sampled free GPU memory was **1178 MiB**; the core temperature peaked at
-82°C at the stock 450 W power limit.
+On 2026-12-08, the same settings passed these checks on a test port before they
+became the production profile:
 
-Pi image attachments, native `read` image results, and RikkaHub image recognition
-were confirmed on the previous single-request profile on 2026-10-23.
+- **Two full windows:** two concurrent requests of about 212K input tokens each,
+  with Pi-style full-window output allowances, found 4 of 4 planted facts each and
+  decoded together. Each wrote about 10,000 tokens.
+- **Vision:** two image questions were answered correctly, one of them while a
+  212K request was prefilling.
+- **Continuation:** a follow-up to a 212K conversation reused 212,049 cached
+  tokens and returned its first token in 0.08 seconds.
+- **Pi agent tasks:** 22 of 24 small coding and data tasks passed at `xhigh`,
+  compared with 21 of 24 for the Qwen3.8 profile on the same tasks.
+- **Memory:** the minimum sampled free GPU memory was **1411 MiB**.
 
-These checks do not establish arbitrary image resolutions, video, full-window
-output, or sustained-load reliability. Memory was sampled, not measured
-continuously, and no permanent guard enforces the 1 GiB desktop reserve. GPU-heavy
-desktop applications can fail to allocate memory while long requests run. Overlay
-was configured, but its internal memory-borrowing branch was not independently
-observed. Changes to capacity, concurrency, or vision residency need a new fit
-check rather than an assumption that this result still applies.
+Measured speeds, in tokens per second:
 
-## Return to the single-request profile
+| Measurement | Qwen4 profile | Previous Qwen3.8 profile |
+| --- | ---: | ---: |
+| Decode, one request (prose / code / math with thinking) | 265 / 452 / 590 | 117 / 183 / 155 |
+| Decode, two requests combined (prose / code / math) | 376 / 567 / 708 | 192 / 296 / 260 |
+| Decode after a 64K prompt | 414 | 163 |
+| Prefill, 64K prompt | 6,529 | 2,751 |
+| Prefill, 212K prompt | about 6,100 | about 2,100 (221K, 2026-10-23) |
 
-The previous profile runs one request at a time with a 224K pool, `rk8v4`, and
-DFlash2, and leaves about 2 GiB of GPU memory free. When you replace a profile,
-rename the old container instead of removing it. To switch back, replace
-`PREVIOUS_CONTAINER` with the retained container's name:
+The high-load checks ran for about 20 minutes per configuration without errors
+or restarts. They do not establish multi-hour reliability, video, or arbitrary
+image resolutions. No permanent guard enforces the 1 GiB desktop reserve, so
+GPU-heavy desktop applications can fail to allocate memory. Changes to context,
+concurrency, speculative decoding, or vision residency need a new fit check.
+
+## Return to the Qwen3.8 profile
+
+The previous profile serves Qwen3.8-27B GSQ-RCO IQ3_S as `qwen3.8-27b` with a
+fixed 474,560-token KV pool and MTP. Its container is kept, stopped. When you
+replace a profile, rename the old container instead of removing it. To switch
+back, replace `PREVIOUS_CONTAINER` with the retained container's name:
 
 ```sh
 docker stop ninfer
-docker rename ninfer ninfer-dual-224k
+docker rename ninfer ninfer-qwen4
 docker rename PREVIOUS_CONTAINER ninfer
 docker start ninfer
 ```
+
+Clients must then use the model ID `qwen3.8-27b` again.
 
 See the [upstream serving documentation for the deployed source revision](https://github.com/iamwavecut/ninfer-all/blob/8d8aa48411f618d92806bca6641bc1429ca80089/docs/serving.md)
 for argument semantics.
