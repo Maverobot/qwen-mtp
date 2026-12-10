@@ -52,6 +52,21 @@ docker logs -f ninfer
 
 Press Ctrl+C to leave the log viewer. This does not stop the server.
 
+A monitoring dashboard runs beside the server as the `ninfer-monitor` user
+service (`~/.config/systemd/user/ninfer-monitor.service`). It is the upstream
+`tools/monitor/monitor.py` sidecar, pinned to the deployed build, listening on
+port 8090 of every host address, sampling `/stats` and `nvidia-smi` once a
+second and keeping six hours of history. It starts and stops with
+`ninfer.service`.
+
+Open `http://<host>:8090` for scheduler occupancy, in-flight and admitted
+requests, host KV use, GPU utilization and power, and host RAM. The
+per-request tiles — decode and prefill throughput, TTFT, processing time, and
+speculative acceptance — stay empty until the server writes a request log:
+the production arguments do not include `--request-log-jsonl`, and the
+dashboard computes those tiles from that file. Device KV occupancy stays empty
+for a server-side reason: this build reports no device page-group counters.
+
 ### Stop
 
 When you want to stop serving, stop the container. This interrupts active requests:
