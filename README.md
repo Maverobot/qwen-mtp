@@ -12,7 +12,7 @@ build but keep their model weights, endpoints, and launch settings separate.
 
 For the separately provisioned NInfer Docker deployment, see
 [Run NInfer](docs/ninfer.md) for startup, connection details, and the validated
-two-request 224K text/image profile. The llama.cpp installers below are unchanged.
+four-request 224K text/image profile. The llama.cpp installers below are unchanged.
 NInfer and the llama.cpp systemd services do not stop each other: stop the active
 backend before starting the other on the same GPU.
 
