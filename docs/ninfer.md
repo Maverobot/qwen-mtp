@@ -52,20 +52,27 @@ docker logs -f ninfer
 
 Press Ctrl+C to leave the log viewer. This does not stop the server.
 
-A monitoring dashboard runs beside the server as the `ninfer-monitor` user
-service (`~/.config/systemd/user/ninfer-monitor.service`). It is the upstream
-`tools/monitor/monitor.py` sidecar, pinned to the deployed build, listening on
-port 8090 of every host address, sampling `/stats` and `nvidia-smi` once a
-second and keeping six hours of history. It starts and stops with
-`ninfer.service`.
+The `ninfer-monitor` user service runs a local copy of the upstream
+`tools/monitor/monitor.py` sidecar, based on the deployed build. It listens on
+port 8090 on all IPv4 addresses and samples `/stats` and `nvidia-smi` about once
+per second. It keeps about six hours of samples in memory; restarting the
+monitor clears this chart history but does not affect the request log.
 
-Open `http://<host>:8090` for scheduler occupancy, in-flight and admitted
-requests, host KV use, GPU utilization and power, and host RAM. The
-per-request tiles — decode and prefill throughput, TTFT, processing time, and
-speculative acceptance — stay empty until the server writes a request log:
-the production arguments do not include `--request-log-jsonl`, and the
-dashboard computes those tiles from that file. Device KV occupancy stays empty
-for a server-side reason: this build reports no device page-group counters.
+The dashboard shows individual samples for about the last 10 minutes. Older
+points show each metric's peak over a 30-second interval. The browser requests
+this smaller view at `/api/dashboard`; `/api/samples` still returns the full
+history on demand.
+
+Open `http://<host>:8090` for scheduler activity, host KV use, and GPU and RAM
+metrics. The production container writes request events to
+`~/.local/share/ninfer-monitor/request-logs/requests.jsonl` on the host. It rotates
+the log at 32 MiB and retains four rotated files. The monitor's `--jsonl` option
+reads the log for per-request throughput, time to first token, processing time,
+and DFlash2 acceptance. Device KV occupancy stays empty because this profile
+reports no device KV page-group capacity.
+
+The dashboard has no authentication. Anyone who can reach port 8090 can see
+recent request timings, token counts, and error messages.
 
 ### Stop
 
@@ -123,12 +130,12 @@ The validated profile uses these settings:
 | --- | --- |
 | Model | Qwen4-35B-A3B GSQ-RCO IQ3_S, NInfer v3 artifact (`WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-NInfer-v3`) |
 | n-gram table | BF16 table (`WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3`), read from its file |
-| Image | `ghcr.io/iamwavecut/ninfer-all:cuda13.4-b6d5ef5d8b90` |
+| Image | `ghcr.io/iamwavecut/ninfer-all:cuda13.4-7391f30b8ce9` (build `2026-12-17.2+7391f30`) |
 | Model ID | `qwen4-35b-a3b` |
-| Per-request context | `229376` tokens (224K) |
-| KV capacity | `917504` tokens: four full 224K windows, allocated at startup |
+| Per-request context | `524288` tokens (512K) |
+| KV capacity | `2097152` tokens: four full 512K windows, allocated at startup |
 | Active generation requests | `4`; further requests wait |
-| Sparse-attention KV | `--kv-resident 32768`: each window's KV in pinned host memory (4900 MiB in total), 700 MiB of blocks on the GPU |
+| Sparse-attention KV | `--kv-resident 32768`: each window's KV in pinned host memory (11200 MiB in total), 700 MiB of blocks on the GPU |
 | Vision | `--vision --vision-residency overlay` |
 | Default reasoning effort | `medium`, which the Qwen4 template renders as `high`; overridable per request |
 | Speculative decoding | DFlash2, `--draft-tokens 6 --draft-min-p 0.6` |
@@ -142,31 +149,42 @@ The server maps `minimal` to `low`, `medium` to `high`, `max` to `xhigh`, and
 
 Qwen4 uses NInfer's checkpoint catalog, not the hybrid prefix cache, so
 `--use-alt-prefix-caching` and `--kv-capacity auto` don't apply. The engine
-allocates the KV for all four 224K windows when it starts, and GPU memory stays
-flat under load. About 2.0 GiB of GPU memory remains free with a light desktop.
+allocates the KV for all four 512K windows when it starts, and GPU memory stays
+flat under load. About 1.2 GiB of GPU memory remains free with a light i3
+desktop.
+
+If the four windows don't fit when the server starts, for example because the
+desktop holds more GPU memory, the engine logs a warning and starts with one
+context pool that the four requests share. A request then reserves its input
+plus its output allowance and waits in the queue while those pages are not
+free.
 
 The sparse-attention layers read only the blocks their indexer selects, so most
 of each window's KV stays in pinned host memory and the GPU caches the blocks a
 step reads. This lets four full windows fit beside the experts. Pinned memory
-can't be swapped or reclaimed, and the host has no swap: the server holds about
-8.8 GiB of host RAM in total.
+can't be swapped or reclaimed: the server holds about 14.8 GiB of host RAM in
+total.
 
 Input, image tokens, reasoning, and generated text share the context window.
-224K is not an additional output allowance. The server has no fixed 16K output
-cap; clients can impose their own limits. The configured Pi client reserves
-4096 tokens beyond its estimated input when calculating the output allowance.
+512K is not an additional output allowance. The server has no fixed 16K output
+cap; clients can impose their own limits. The configured Pi client caps the
+output allowance at 65,536 tokens (`maxTokens`) and otherwise uses the room left
+in the window after its input estimate and a safety margin.
 
 ### Concurrent requests
 
-Pi sets its output allowance to the remaining window, so each Pi request needs a
-full 224K window regardless of prompt length. The server holds a full window for
-each of its four generation slots, so four Pi requests generate concurrently. A
-fifth request waits for a free slot.
+The server holds a full 512K window for each of its four generation slots, so
+four Pi requests generate concurrently. A fifth request waits for a free slot.
+The 64K output cap matters only if the server starts with the shared context
+pool: each request then reserves its input plus 64K instead of nearly the
+whole window, so four sessions still fit unless together they need more than
+the pool holds.
 
 Long prompts that arrive together prefill one after another. Four cold prompts
-of about 212K tokens each returned their first tokens after 52, 108, 159, and
-203 seconds. A single cold 212K prompt takes about 36 seconds, and a follow-up
-turn that reuses the cached conversation starts in well under a second.
+of about 212K tokens each returned their first tokens after 51, 104, 149, and
+194 seconds. A single cold prompt of about 500K tokens takes about 93 seconds,
+and a follow-up turn that reuses the cached conversation starts in well under a
+second.
 
 The retained container is the source of truth for its image and launch arguments:
 
@@ -177,49 +195,56 @@ docker inspect ninfer --format '{{json .Config.Cmd}}'
 
 ## Validation scope
 
-On 2026-12-10, the same settings passed these checks on a test port before they
-became the production profile:
+On 2026-12-17, the same settings passed these checks on a test port before they
+became the production profile. Output allowances were capped at 65,536 tokens,
+as the Pi client does:
 
-- **Four full windows:** four concurrent requests of about 212K input tokens
-  each, with Pi-style full-window output allowances, found 4 of 4 planted facts
-  each and decoded together. Each wrote 8,000 to 14,000 tokens.
+- **Four long prompts:** four concurrent requests of about 212K input tokens
+  each found 4 of 4 planted facts each and decoded together. Each wrote 12,000
+  to 15,000 tokens.
+- **One 500K prompt:** a request of 500,654 input tokens found 4 of 4 planted
+  facts and decoded at 235 tokens per second.
 - **Vision:** two image questions were answered correctly, one of them while a
   212K request was prefilling.
-- **Continuation:** a follow-up to a 212K conversation reused 212,363 cached
-  tokens and returned its first token in 0.12 seconds.
+- **Continuation:** a follow-up to a 500K conversation reused 500,544 cached
+  tokens and returned its first token in 0.18 seconds.
 - **Pi agent tasks:** 21 of 24 small coding and data tasks passed at `xhigh`
-  with four running at once; the batch took 140 seconds. The previous two-slot
-  profile passed 22 of 24 and took 227 seconds with two at once. Both profiles
-  failed the same strict Chinese-formatting task.
-- **Memory:** the minimum sampled free GPU memory was **2030 MiB**, and the
-  host's available memory stayed above 15 GiB.
+  with four running at once, as in the previous 224K profile. The batch took
+  205 seconds instead of 140: the model wrote 57% more tokens in this run, while
+  per-request decode speed and time to first token were unchanged. One run does
+  not show whether the longer output is sampling variance or a change in the
+  new build. Both profiles failed the same strict Chinese-formatting task.
+- **Memory:** the minimum sampled free GPU memory was **1156 MiB**, and the
+  host's available memory stayed above 8.3 GiB.
 
-Measured speeds, in tokens per second. The two-slot column is the previous
-Qwen4 profile (two windows held on the GPU), measured again on the same day:
+Measured speeds, in tokens per second. The 224K column is the previous
+production profile on build `2026-12-07.9+b6d5ef5`, measured on 2026-12-10:
 
-| Measurement | Four slots (production) | Two slots, KV on GPU | Qwen3.8 profile |
+| Measurement | 512K (production) | 224K, previous build | Qwen3.8 profile |
 | --- | ---: | ---: | ---: |
-| Decode, one request (prose / code / math with thinking) | 203 / 334 / 493 | 289 / 490 / 603 | 117 / 183 / 155 |
-| Decode, two requests combined (prose / code / math) | 338 / 523 / 591 | 389 / 556 / 676 | 192 / 296 / 260 |
-| Decode, four requests combined (prose / code / math) | 476 / 565 / 596 | not possible | not possible |
-| Decode after a 64K prompt | 378 | 435 | 163 |
-| Prefill, 64K prompt | 6,260 | 6,488 | 2,751 |
+| Decode, one request (prose / code / math with thinking) | 187 / 342 / 484 | 203 / 334 / 493 | 117 / 183 / 155 |
+| Decode, two requests combined (prose / code / math) | 359 / 581 / 642 | 338 / 523 / 591 | 192 / 296 / 260 |
+| Decode, four requests combined (prose / code / math) | 521 / 652 / 676 | 476 / 565 / 596 | not possible |
+| Decode after a 64K prompt | 351 | 378 | 163 |
+| Prefill, 64K prompt | 6,356 | 6,260 | 2,751 |
 
-Four slots trade single-request speed for concurrency. A control run isolated
-the causes: with two slots, streamed KV alone kept single-request speed but cost
-5-13% of the two-request total; the single-request slowdown comes from
-`--max-concurrency 4`.
+Each cell is one run. Four slots trade single-request speed for concurrency: a
+two-slot profile with all KV on the GPU decoded single requests at 289 / 490 /
+603 tokens per second.
 
-The high-load checks ran for about 10 minutes without errors or restarts. They
+The high-load checks ran for about 15 minutes without errors or restarts. They
 do not establish multi-hour reliability, video, or arbitrary image resolutions.
-No permanent guard enforces the 1 GiB desktop reserve, so GPU-heavy desktop
-applications can fail to allocate memory. Changes to context, concurrency,
+No permanent guard keeps GPU memory free for the desktop. With about 1.2 GiB
+free, GPU-heavy desktop applications can fail to allocate memory. Changes to context, concurrency,
 speculative decoding, or vision residency need a new fit check.
 
 ## Return to a previous profile
 
 The earlier profiles are kept as stopped containers:
 
+- Qwen4 with four 224K slots on build `2026-12-07.9+b6d5ef5`
+  (`ninfer-qwen4-4x224k-20261217`): about 2.0 GiB of free GPU memory. Clients
+  must use a context window of 229,376 tokens again.
 - Qwen4 with two slots and all KV on the GPU: faster single requests, about
   1.4 GiB of free GPU memory, and a third request waits.
 - Qwen3.8-27B GSQ-RCO IQ3_S, served as `qwen3.8-27b` with a fixed
@@ -235,5 +260,5 @@ docker rename PREVIOUS_CONTAINER ninfer
 docker start ninfer
 ```
 
-See the [upstream serving documentation for the deployed source revision](https://github.com/iamwavecut/ninfer-all/blob/b6d5ef5d8b90d96560b504bfa5b7096215dcc231/docs/serving.md)
+See the [upstream serving documentation for the deployed source revision](https://github.com/iamwavecut/ninfer-all/blob/7391f30b8ce91202c16554c5602c87a50062eeeb/docs/serving.md)
 for argument semantics.
