@@ -53,10 +53,10 @@ docker logs -f ninfer
 Press Ctrl+C to leave the log viewer. This does not stop the server.
 
 The `ninfer-monitor` user service runs a local copy of the upstream
-`tools/monitor/monitor.py` sidecar, based on the deployed build. It listens on
-port 8090 on all IPv4 addresses and samples `/stats` and `nvidia-smi` about once
-per second. It keeps about six hours of samples in memory; restarting the
-monitor clears this chart history but does not affect the request log.
+`tools/monitor/monitor.py` sidecar. It listens on port 8090 on all IPv4
+addresses and samples `/stats` and `nvidia-smi` about once per second. It keeps
+about six hours of samples in memory; restarting the monitor clears this chart
+history but does not affect the request log.
 
 The dashboard shows individual samples for about the last 10 minutes. Older
 points show each metric's peak over a 30-second interval. The browser requests
@@ -68,7 +68,7 @@ metrics. The production container writes request events to
 `~/.local/share/ninfer-monitor/request-logs/requests.jsonl` on the host. It rotates
 the log at 32 MiB and retains four rotated files. The monitor's `--jsonl` option
 reads the log for per-request throughput, time to first token, processing time,
-and DFlash2 acceptance. Device KV occupancy stays empty because this profile
+and DFlash2 acceptance. Device KV occupancy stays empty when the server
 reports no device KV page-group capacity.
 
 The dashboard has no authentication. Anyone who can reach port 8090 can see
@@ -76,10 +76,12 @@ recent request timings, token counts, and error messages.
 
 ### Stop
 
-When you want to stop serving, stop the container. This interrupts active requests:
+Pause clients and check `curl -fsS http://127.0.0.1:13838/v1/load`. Stop only
+when `requests` reports zero for `admitted`, `decode_ready`, `materializing`,
+`prefilling`, `running`, and `waiting`:
 
 ```sh
-docker stop ninfer
+docker stop --time -1 ninfer
 ```
 
 ## Connect and check readiness
@@ -98,6 +100,7 @@ docker stop ninfer
    ```sh
    curl -fsS "http://SERVER_HOST:13838/health"
    curl -fsS "http://SERVER_HOST:13838/v1/models"
+   curl -fsS "http://SERVER_HOST:13838/v1/load"
    ```
 
 3. Configure your OpenAI Chat Completions client with base URL
@@ -119,23 +122,27 @@ Do not expose this unauthenticated service publicly.
 
 The service is ready when the container is `running`, `/health` returns HTTP 200
 with status `ok`, and `/v1/models` matches the profile's model ID, context limit,
-and vision capability. A running container alone does not prove the model has
-finished loading.
+and vision capability. Check `capacity` in `/v1/load` for the expected
+`max_concurrency`, `max_context`, and `kv_capacity_tokens`. A running container
+alone does not prove the model has finished loading.
 
 ## Saved RTX 4090 profile
 
-The validated profile uses these settings:
+The saved `ninfer` container uses these settings:
 
 | Setting | Value |
 | --- | --- |
 | Model | Qwen4-35B-A3B GSQ-RCO IQ3_S, NInfer v3 artifact (`WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-NInfer-v3`) |
 | n-gram table | BF16 table (`WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-v3`), read from its file |
-| Image | `ghcr.io/iamwavecut/ninfer-all:cuda13.4-7391f30b8ce9` (build `2026-12-17.2+7391f30`) |
+| Image | `ghcr.io/iamwavecut/ninfer-all@sha256:80db6fb0a9cd228d6bf9d1476426febb05ac42e0277292b5ad0010e276f63aeb` |
+| Build | `2026-12-22.6+5194bdb` |
 | Model ID | `qwen4-35b-a3b` |
-| Per-request context | `524288` tokens (512K) |
-| KV capacity | `2097152` tokens: four full 512K windows, allocated at startup |
-| Active generation requests | `4`; further requests wait |
-| Sparse-attention KV | `--kv-resident 32768`: each window's KV in pinned host memory (11200 MiB in total), 700 MiB of blocks on the GPU |
+| Per-request context | `--max-context 524288` (512K tokens) |
+| Shared KV pool | `--kv-page-budget 8402` (MiB), approximately 1,536K tokens |
+| Active generation requests | `--max-concurrency 8` |
+| Output limit when omitted | `--default-max-tokens 65536` |
+| Sparse-attention KV | `--kv-resident 32768`: pinned host memory with a GPU cache for selected blocks |
+| Structured output | `--structured-output` |
 | Vision | `--vision --vision-residency overlay` |
 | Default reasoning effort | `medium`, which the Qwen4 template renders as `high`; overridable per request |
 | Speculative decoding | DFlash2, `--draft-tokens 6 --draft-min-p 0.6` |
@@ -148,43 +155,30 @@ The server maps `minimal` to `low`, `medium` to `high`, `max` to `xhigh`, and
 `none` to `off`.
 
 Qwen4 uses NInfer's checkpoint catalog, not the hybrid prefix cache, so
-`--use-alt-prefix-caching` and `--kv-capacity auto` don't apply. The engine
-allocates the KV for all four 512K windows when it starts, and GPU memory stays
-flat under load. About 1.2 GiB of GPU memory remains free with a light i3
-desktop.
+`--use-alt-prefix-caching` and `--kv-capacity auto` don't apply. The page
+budget sets the size of the shared pool; `--kv-resident` controls how much
+sparse-attention KV stays on the GPU. Pinned host memory can't be swapped out.
 
-If the four windows don't fit when the server starts, for example because the
-desktop holds more GPU memory, the engine logs a warning and starts with one
-context pool that the four requests share. A request then reserves its input
-plus its output allowance and waits in the queue while those pages are not
-free.
+### Context and output limits
 
-The sparse-attention layers read only the blocks their indexer selects, so most
-of each window's KV stays in pinned host memory and the GPU caches the blocks a
-step reads. This lets four full windows fit beside the experts. Pinned memory
-can't be swapped or reclaimed: the server holds about 14.8 GiB of host RAM in
-total.
+Input (including image tokens), reasoning, and generated text share the 512K
+context window. If a Chat Completions request omits the output limit, the
+server defaults to 65,536 tokens. An explicit positive `max_tokens` overrides
+that default, even above 65,536. With `max_tokens: -1`, the server derives the
+allowance from the context instead. In all cases, output is limited by the
+space left after the prompt.
 
-Input, image tokens, reasoning, and generated text share the context window.
-512K is not an additional output allowance. The server has no fixed 16K output
-cap; clients can impose their own limits. The configured Pi client caps the
-output allowance at 65,536 tokens (`maxTokens`) and otherwise uses the room left
-in the window after its input estimate and a safety margin.
+The configured Pi client separately caps its output allowance at 65,536 tokens
+(`maxTokens`) and accounts for its input estimate and a safety margin.
 
 ### Concurrent requests
 
-The server holds a full 512K window for each of its four generation slots, so
-four Pi requests generate concurrently. A fifth request waits for a free slot.
-The 64K output cap matters only if the server starts with the shared context
-pool: each request then reserves its input plus 64K instead of nearly the
-whole window, so four sessions still fit unless together they need more than
-the pool holds.
-
-Long prompts that arrive together prefill one after another. Four cold prompts
-of about 212K tokens each returned their first tokens after 51, 104, 149, and
-194 seconds. A single cold prompt of about 500K tokens takes about 93 seconds,
-and a follow-up turn that reuses the cached conversation starts in well under a
-second.
+Up to eight requests can run at once. They share approximately 1,536K tokens
+of KV capacity, not eight full 512K windows or a fixed quota per slot. Each
+request reserves space for its prompt, output allowance, and draft tokens.
+Requests queue if all eight slots are busy **or** the pool lacks enough free
+pages for the next reservation. A large output allowance can therefore make
+other requests wait even when a slot is free.
 
 The retained container is the source of truth for its image and launch arguments:
 
@@ -193,11 +187,11 @@ docker inspect ninfer --format '{{.Config.Image}}'
 docker inspect ninfer --format '{{json .Config.Cmd}}'
 ```
 
-## Validation scope
+## Historical results: four full 512K windows
 
-On 2026-12-17, the same settings passed these checks on a test port before they
-became the production profile. Output allowances were capped at 65,536 tokens,
-as the Pi client does:
+These checks and measurements are for the previous four-slot profile on build
+`2026-12-17.2+7391f30`, **not** the eight-slot shared pool. The checks ran on a
+test port on 2026-12-17 with output allowances capped at 65,536 tokens:
 
 - **Four long prompts:** four concurrent requests of about 212K input tokens
   each found 4 of 4 planted facts each and decoded together. Each wrote 12,000
@@ -217,10 +211,10 @@ as the Pi client does:
 - **Memory:** the minimum sampled free GPU memory was **1156 MiB**, and the
   host's available memory stayed above 8.3 GiB.
 
-Measured speeds, in tokens per second. The 224K column is the previous
+Measured speeds, in tokens per second. The 224K column shows an earlier
 production profile on build `2026-12-07.9+b6d5ef5`, measured on 2026-12-10:
 
-| Measurement | 512K (production) | 224K, previous build | Qwen3.8 profile |
+| Measurement | 512K (four slots) | 224K, previous build | Qwen3.8 profile |
 | --- | ---: | ---: | ---: |
 | Decode, one request (prose / code / math with thinking) | 187 / 342 / 484 | 203 / 334 / 493 | 117 / 183 / 155 |
 | Decode, two requests combined (prose / code / math) | 359 / 581 / 642 | 338 / 523 / 591 | 192 / 296 / 260 |
@@ -234,14 +228,15 @@ two-slot profile with all KV on the GPU decoded single requests at 289 / 490 /
 
 The high-load checks ran for about 15 minutes without errors or restarts. They
 do not establish multi-hour reliability, video, or arbitrary image resolutions.
-No permanent guard keeps GPU memory free for the desktop. With about 1.2 GiB
-free, GPU-heavy desktop applications can fail to allocate memory. Changes to context, concurrency,
-speculative decoding, or vision residency need a new fit check.
+Changes to context, concurrency, speculative decoding, or vision residency
+need a new fit check.
 
 ## Return to a previous profile
 
 The earlier profiles are kept as stopped containers:
 
+- Qwen4 with four full 512K windows on build `2026-12-17.2+7391f30`
+  (`ninfer-qwen4-c4-full-20261222`).
 - Qwen4 with four 224K slots on build `2026-12-07.9+b6d5ef5`
   (`ninfer-qwen4-4x224k-20261217`): about 2.0 GiB of free GPU memory. Clients
   must use a context window of 229,376 tokens again.
@@ -251,14 +246,17 @@ The earlier profiles are kept as stopped containers:
   474,560-token KV pool and MTP. Clients must then use that model ID again.
 
 When you replace a profile, rename the old container instead of removing it. To
-switch back, replace `PREVIOUS_CONTAINER` with the retained container's name:
+switch back, pause clients and [stop NInfer](#stop) first. Replace
+`PREVIOUS_CONTAINER` with the retained container's name:
 
 ```sh
-docker stop ninfer
-docker rename ninfer ninfer-qwen4
+docker rename ninfer ninfer-qwen4-c8-p1536-20261222
 docker rename PREVIOUS_CONTAINER ninfer
 docker start ninfer
 ```
 
-See the [upstream serving documentation for the deployed source revision](https://github.com/iamwavecut/ninfer-all/blob/7391f30b8ce91202c16554c5602c87a50062eeeb/docs/serving.md)
+[Check readiness](#connect-and-check-readiness) against the restored profile
+before resuming clients.
+
+See the [upstream serving documentation for the deployed source revision](https://github.com/iamwavecut/ninfer-all/blob/5194bdbe6fa4ae7c5f47b7c66b8aff0785cd3305/docs/serving.md)
 for argument semantics.
